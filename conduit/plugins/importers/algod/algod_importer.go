@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -47,6 +49,12 @@ var (
 
 const catchpointsURL = "https://algorand-catchpoints.s3.us-east-2.amazonaws.com/consolidated/%s_catchpoints.txt"
 
+// leadNodeState holds the lead node's current round and the timestamp when it was last updated
+type leadNodeState struct {
+	Round     uint64
+	Timestamp time.Time
+}
+
 type algodImporter struct {
 	aclient *algod.Client
 	logger  *logrus.Logger
@@ -55,6 +63,14 @@ type algodImporter struct {
 	cancel  context.CancelFunc
 	mode    int
 	genesis *sdk.Genesis
+
+	// Lead node sync fields (only used when LeadNodeURL is configured)
+	leadClient    *algod.Client
+	leadState     atomic.Value      // stores leadNodeState
+	syncTrigger   chan struct{}     // buffered channel (size 1) to trigger follower sync
+	pollingCtx    context.Context   // context for background goroutines
+	pollingCancel context.CancelFunc // cancel function for background goroutines
+	pollingWg     sync.WaitGroup    // wait group for background goroutines
 }
 
 //go:embed sample.yaml
@@ -69,6 +85,24 @@ var algodImporterMetadata = plugins.Metadata{
 
 func (algodImp *algodImporter) OnComplete(input data.BlockData) error {
 	if algodImp.mode == followerMode {
+		// If lead-based sync is enabled, trigger the sync goroutine (non-blocking)
+		if algodImp.leadClient != nil {
+			// Non-blocking send to trigger channel
+			// This ensures OnComplete returns immediately without waiting
+			select {
+			case algodImp.syncTrigger <- struct{}{}:
+				// Successfully triggered sync
+				algodImp.logger.Tracef("importer algod.OnComplete() triggered follower sync")
+			default:
+				// Channel is full, sync already queued/running - skip
+				// This is fine because sync will catch up to latest lead round
+				algodImp.logger.Tracef("importer algod.OnComplete() sync already in progress, skipping trigger")
+			}
+			// Return immediately - do NOT wait for sync to complete
+			return nil
+		}
+
+		// Fall back to old behavior if no lead client configured
 		syncRound := input.Round() + 1
 		_, err := algodImp.aclient.SetSyncRound(syncRound).Do(algodImp.ctx)
 		algodImp.logger.Tracef("importer algod.OnComplete(BlockData) called SetSyncRound(syncRound=%d) err: %v", syncRound, err)
@@ -410,6 +444,85 @@ func (algodImp *algodImporter) Init(ctx context.Context, initProvider data.InitP
 
 	algodImp.genesis = &genesis
 
+	// Initialize lead node client if configured
+	if algodImp.cfg.LeadNodeURL != "" {
+		// Set default values for timing configurations
+		if algodImp.cfg.LeadNodePollInterval == 0 {
+			algodImp.cfg.LeadNodePollInterval = 500 * time.Millisecond
+		}
+		if algodImp.cfg.FollowerCatchupTimeout == 0 {
+			algodImp.cfg.FollowerCatchupTimeout = 5 * time.Second
+		}
+		if algodImp.cfg.FollowerCatchupRetryInterval == 0 {
+			algodImp.cfg.FollowerCatchupRetryInterval = 1 * time.Second
+		}
+		// LeadResyncDelay defaults to 0 (immediate), so no need to set default
+
+		// Validate configuration
+		if algodImp.cfg.LeadNodePollInterval <= 0 || algodImp.cfg.LeadNodePollInterval > 60*time.Second {
+			return fmt.Errorf("lead-node-poll-interval must be > 0 and <= 60s, got: %v", algodImp.cfg.LeadNodePollInterval)
+		}
+		if algodImp.cfg.FollowerCatchupTimeout <= 0 {
+			return fmt.Errorf("follower-catchup-timeout must be > 0, got: %v", algodImp.cfg.FollowerCatchupTimeout)
+		}
+		if algodImp.cfg.FollowerCatchupRetryInterval <= 0 {
+			return fmt.Errorf("follower-catchup-retry-interval must be > 0, got: %v", algodImp.cfg.FollowerCatchupRetryInterval)
+		}
+		if algodImp.cfg.LeadResyncDelay < 0 {
+			return fmt.Errorf("lead-resync-delay must be >= 0, got: %v", algodImp.cfg.LeadResyncDelay)
+		}
+
+		// Determine lead node token (use follower token if not specified)
+		leadToken := algodImp.cfg.LeadNodeToken
+		if leadToken == "" {
+			leadToken = algodImp.cfg.Token
+			algodImp.logger.Info("Lead node token not specified, using follower node token")
+		}
+
+		// Parse and validate lead node URL
+		leadURL, err := url.Parse(algodImp.cfg.LeadNodeURL)
+		if err != nil {
+			return fmt.Errorf("invalid lead-node-url: %w", err)
+		}
+		if leadURL.Scheme != "http" && leadURL.Scheme != "https" {
+			algodImp.cfg.LeadNodeURL = "http://" + algodImp.cfg.LeadNodeURL
+			algodImp.logger.Infof("Added http prefix to lead node URL: %s", algodImp.cfg.LeadNodeURL)
+		}
+
+		// Create lead node client
+		algodImp.leadClient, err = algod.MakeClient(algodImp.cfg.LeadNodeURL, leadToken)
+		if err != nil {
+			return fmt.Errorf("failed to create lead node client: %w", err)
+		}
+
+		// Get initial lead node status
+		leadStatus, err := algodImp.leadClient.Status().Do(algodImp.ctx)
+		if err != nil {
+			return fmt.Errorf("failed to get initial lead node status: %w", err)
+		}
+
+		// Initialize lead state with initial round and timestamp
+		initialState := leadNodeState{
+			Round:     leadStatus.LastRound,
+			Timestamp: time.Now().UTC(),
+		}
+		algodImp.leadState.Store(initialState)
+
+		// Create polling context and sync trigger channel
+		algodImp.pollingCtx, algodImp.pollingCancel = context.WithCancel(algodImp.ctx)
+		algodImp.syncTrigger = make(chan struct{}, 1)
+
+		// Start background goroutines
+		algodImp.startLeadNodePolling()
+		algodImp.startFollowerSyncLoop()
+
+		algodImp.logger.Infof("Lead node polling enabled, initial round: %d at %s (UTC), interval: %v",
+			initialState.Round,
+			initialState.Timestamp.Format(time.RFC3339),
+			algodImp.cfg.LeadNodePollInterval)
+		algodImp.logger.Info("Lead-based sync will activate after first block is processed")
+	}
+
 	return algodImp.catchupNode(genesis.Network, uint64(initProvider.NextDBRound()))
 }
 
@@ -420,7 +533,219 @@ func (algodImp *algodImporter) GetGenesis() (*sdk.Genesis, error) {
 	return nil, fmt.Errorf("algod importer is missing its genesis: GetGenesis() should be called only after Init()")
 }
 
+// startLeadNodePolling starts a background goroutine that polls the lead node for status updates
+func (algodImp *algodImporter) startLeadNodePolling() {
+	algodImp.pollingWg.Add(1)
+	go func() {
+		defer algodImp.pollingWg.Done()
+
+		ticker := time.NewTicker(algodImp.cfg.LeadNodePollInterval)
+		defer ticker.Stop()
+
+		previousRound := uint64(0)
+
+		for {
+			select {
+			case <-ticker.C:
+				status, err := algodImp.leadClient.Status().Do(algodImp.pollingCtx)
+				if err != nil {
+					algodImp.logger.Warnf("Failed to poll lead node status: %v", err)
+					continue
+				}
+
+				newRound := status.LastRound
+
+				// Log the status response details
+				algodImp.logger.Tracef("Lead node status response: LastRound=%d, LastVersion=%s, NextVersion=%s, NextVersionRound=%d, TimeSinceLastRound=%d",
+					status.LastRound,
+					status.LastVersion,
+					status.NextVersion,
+					status.NextVersionRound,
+					status.TimeSinceLastRound)
+
+				if newRound != previousRound {
+					// Create new state with current round and timestamp
+					newState := leadNodeState{
+						Round:     newRound,
+						Timestamp: time.Now().UTC(),
+					}
+
+					// Store atomically
+					algodImp.leadState.Store(newState)
+
+					algodImp.logger.Infof("Lead node advanced to round %d at %s (previous: %d, delta: +%d)",
+						newRound,
+						newState.Timestamp.Format(time.RFC3339),
+						previousRound,
+						newRound-previousRound)
+
+					previousRound = newRound
+
+					// Trigger sync proactively (non-blocking)
+					select {
+					case algodImp.syncTrigger <- struct{}{}:
+						algodImp.logger.Tracef("Lead advanced, triggered follower sync")
+					default:
+						algodImp.logger.Tracef("Lead advanced, sync already in progress")
+					}
+				}
+
+			case <-algodImp.pollingCtx.Done():
+				algodImp.logger.Info("Lead node polling stopped")
+				return
+			}
+		}
+	}()
+}
+
+// startFollowerSyncLoop starts a background goroutine that syncs the follower to the lead
+func (algodImp *algodImporter) startFollowerSyncLoop() {
+	algodImp.pollingWg.Add(1)
+	go func() {
+		defer algodImp.pollingWg.Done()
+
+		for {
+			select {
+			case <-algodImp.syncTrigger:
+				algodImp.syncFollowerToLead()
+
+			case <-algodImp.pollingCtx.Done():
+				algodImp.logger.Info("Follower sync loop stopped")
+				return
+			}
+		}
+	}()
+}
+
+// syncFollowerToLead syncs the follower node to the lead node's latest round minus 1 (clamped to 0)
+func (algodImp *algodImporter) syncFollowerToLead() {
+	// Get current lead state
+	state := algodImp.leadState.Load().(leadNodeState)
+	leadRound := state.Round
+	targetTime := state.Timestamp
+
+	// Sync to lead round - 1, clamped to 0
+	var targetRound uint64
+	if leadRound > 0 {
+		targetRound = leadRound - 1
+	} else {
+		targetRound = 0
+	}
+
+	for {
+		// Get follower status
+		followerStatus, err := algodImp.aclient.Status().Do(algodImp.pollingCtx)
+		if err != nil {
+			algodImp.logger.Warnf("Failed to get follower status during sync: %v", err)
+			return
+		}
+
+		followerRound := followerStatus.LastRound
+
+		// Check if already caught up
+		if followerRound >= targetRound {
+			algodImp.logger.Tracef("Follower already at or ahead of target (follower=%d, target=%d, lead=%d)",
+				followerRound, targetRound, leadRound)
+			return
+		}
+
+		lag := targetRound - followerRound
+		algodImp.logger.Infof("Syncing follower to lead-1: follower=%d, lead=%d, target=%d (at %s UTC), lag=%d rounds",
+			followerRound,
+			leadRound,
+			targetRound,
+			targetTime.Format(time.RFC3339),
+			lag)
+
+		// Tell follower to sync to target round
+		algodImp.logger.Infof("Calling SetSyncRound to move follower from round %d to round %d (lead-1)", followerRound, targetRound)
+		setSyncResponse, err := algodImp.aclient.SetSyncRound(targetRound).Do(algodImp.pollingCtx)
+		if err != nil {
+			algodImp.logger.Errorf("Failed to set sync round to %d: %v", targetRound, err)
+			return
+		}
+		algodImp.logger.Infof("SetSyncRound succeeded - follower will sync to round %d (response: %+v)", targetRound, setSyncResponse)
+
+		// Wait for follower to catch up
+		ticker := time.NewTicker(algodImp.cfg.FollowerCatchupRetryInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				status, err := algodImp.aclient.Status().Do(algodImp.pollingCtx)
+				if err != nil {
+					algodImp.logger.Warnf("Failed to check follower status during catchup: %v", err)
+					continue
+				}
+
+				currentRound := status.LastRound
+				if currentRound >= targetRound {
+					algodImp.logger.Infof("Follower successfully caught up to round %d", targetRound)
+					goto checkForNewLeadRound
+				}
+
+				remainingRounds := targetRound - currentRound
+				progressPct := float64(currentRound-followerRound) / float64(targetRound-followerRound) * 100
+				algodImp.logger.Infof("Follower syncing: current=%d, target=%d, remaining=%d rounds (%.1f%% complete)",
+					currentRound, targetRound, remainingRounds, progressPct)
+
+			case <-algodImp.pollingCtx.Done():
+				algodImp.logger.Info("Follower sync cancelled")
+				return
+			}
+		}
+
+	checkForNewLeadRound:
+		// Check if lead advanced while we were syncing
+		newState := algodImp.leadState.Load().(leadNodeState)
+		newLeadRound := newState.Round
+
+		// Calculate new target round (lead - 1, clamped to 0)
+		var newTargetRound uint64
+		if newLeadRound > 0 {
+			newTargetRound = newLeadRound - 1
+		} else {
+			newTargetRound = 0
+		}
+
+		if newTargetRound > targetRound {
+			algodImp.logger.Infof("Lead advanced during sync: old lead=%d (target=%d), new lead=%d (target=%d) at %s UTC, applying delay",
+				leadRound,
+				targetRound,
+				newLeadRound,
+				newTargetRound,
+				newState.Timestamp.Format(time.RFC3339))
+
+			// Apply resync delay if configured
+			if algodImp.cfg.LeadResyncDelay > 0 {
+				select {
+				case <-time.After(algodImp.cfg.LeadResyncDelay):
+				case <-algodImp.pollingCtx.Done():
+					return
+				}
+			}
+
+			// Continue loop with new target
+			leadRound = newLeadRound
+			targetRound = newTargetRound
+			targetTime = newState.Timestamp
+			continue
+		}
+
+		// Sync complete
+		algodImp.logger.Infof("Follower sync complete at round %d (lead is at %d)", targetRound, leadRound)
+		return
+	}
+}
+
 func (algodImp *algodImporter) Close() error {
+	// Cancel background goroutines if lead sync is enabled
+	if algodImp.pollingCancel != nil {
+		algodImp.pollingCancel()
+		algodImp.pollingWg.Wait()
+	}
+
 	if algodImp.cancel != nil {
 		algodImp.cancel()
 	}
@@ -560,8 +885,23 @@ func (algodImp *algodImporter) GetBlock(rnd uint64) (data.BlockData, error) {
 	if err != nil {
 		target := &SyncError{}
 		if errors.As(err, &target) {
-			algodImp.logger.Warnf("importer algod.GetBlock() sync error detected, attempting to set the sync round to recover the node: %s", err.Error())
-			_, _ = algodImp.aclient.SetSyncRound(rnd).Do(algodImp.ctx)
+			algodImp.logger.Warnf("importer algod.GetBlock() sync error detected, attempting to recover: %s", err.Error())
+
+			// If lead-based sync is enabled, trigger sync via the channel
+			// Otherwise fall back to direct SetSyncRound call
+			if algodImp.mode == followerMode && algodImp.leadClient != nil {
+				algodImp.logger.Infof("GetBlock sync error - triggering lead-based sync for recovery")
+				select {
+				case algodImp.syncTrigger <- struct{}{}:
+					algodImp.logger.Tracef("GetBlock error recovery triggered follower sync")
+				default:
+					algodImp.logger.Tracef("GetBlock error recovery - sync already in progress")
+				}
+			} else {
+				// Old behavior: directly call SetSyncRound
+				algodImp.logger.Infof("GetBlock sync error - calling SetSyncRound(%d) for recovery", rnd)
+				_, _ = algodImp.aclient.SetSyncRound(rnd).Do(algodImp.ctx)
+			}
 		} else {
 			err = fmt.Errorf("importer algod.GetBlock() error getting block for round %d, check node configuration: %s", rnd, err)
 			algodImp.logger.Error(err.Error())

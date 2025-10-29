@@ -1,0 +1,68 @@
+# ---------- Builder layer: Install Go and build conduit from source ----------
+FROM debian:bullseye-slim AS builder
+
+ARG GOLANG_VERSION=1.25.3
+ARG TARGETARCH=arm64
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install build dependencies
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        wget \
+        make \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Go
+WORKDIR /root
+RUN wget --quiet https://go.dev/dl/go${GOLANG_VERSION}.linux-${TARGETARCH}.tar.gz && \
+    tar -C /usr/local -xzf go${GOLANG_VERSION}.linux-${TARGETARCH}.tar.gz && \
+    rm go${GOLANG_VERSION}.linux-${TARGETARCH}.tar.gz
+
+ENV GOROOT=/usr/local/go
+ENV GOPATH=/go
+ENV PATH=$GOPATH/bin:$GOROOT/bin:$PATH
+
+# Set up workspace
+WORKDIR /build
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Copy source code
+COPY . .
+
+# Build conduit binary
+RUN cd cmd/conduit && \
+    go build -ldflags="-s -w \
+        -X github.com/algorand/conduit/version.Hash=$(git log -n 1 --pretty='%H' 2>/dev/null || echo 'dev') \
+        -X github.com/algorand/conduit/version.ShortHash=$(git log -n 1 --pretty='%h' 2>/dev/null || echo 'dev') \
+        -X github.com/algorand/conduit/version.CompileTime=$(date -u +%Y-%m-%dT%H:%M:%S%z) \
+        -X 'github.com/algorand/conduit/version.ReleaseVersion=Dev Build'" \
+    -o /conduit-binary
+
+# ---------- Runtime layer: Minimal image with conduit binary ----------
+FROM debian:bullseye-slim
+
+# Hard code UID/GID to 999 for consistency in advanced deployments.
+# Install ca-certificates to enable using infra providers.
+# Install gosu for fancy data directory management.
+RUN groupadd --gid=999 --system algorand && \
+    useradd --uid=999 --no-log-init --create-home --system --gid algorand algorand && \
+    mkdir -p /data && \
+    chown -R algorand.algorand /data && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends gosu ca-certificates && \
+    update-ca-certificates && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Copy built binary from builder
+COPY --from=builder /conduit-binary /usr/local/bin/conduit
+COPY docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+
+ENV CONDUIT_DATA_DIR=/data
+WORKDIR /data
+
+ENTRYPOINT ["docker-entrypoint.sh"]
