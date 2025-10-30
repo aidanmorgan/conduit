@@ -17,6 +17,8 @@ type Config struct {
 	Token string `yaml:"token"`
 	// <code>catchup-config</code> is an optional set of parameters used to catchup an algod node in follower mode with the pipeline round on startup.
 	CatchupConfig CatchupParams `yaml:"catchup-config"`
+	// <code>enable-lead-sync</code> is a killswitch to enable/disable lead-based sync. When false, Conduit uses the original master branch logic even if lead-node-url is configured. Default is true when lead-node-url is configured.
+	EnableLeadSync *bool `yaml:"enable-lead-sync"`
 	// <code>lead-node-url</code> is the URL of the lead algod node to poll for latest round information. When configured, the follower node will be synced to the lead node's latest round.
 	LeadNodeURL string `yaml:"lead-node-url"`
 	// <code>lead-node-token</code> is the API token for the lead node. If not specified, defaults to the follower node's token.
