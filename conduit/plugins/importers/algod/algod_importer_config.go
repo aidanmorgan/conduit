@@ -23,14 +23,14 @@ type Config struct {
 	LeadNodeURL string `yaml:"lead-node-url"`
 	// <code>lead-node-token</code> is the API token for the lead node. If not specified, defaults to the follower node's token.
 	LeadNodeToken string `yaml:"lead-node-token"`
-	// <code>lead-node-poll-interval</code> is how often to poll the lead node for status updates. Default is 500ms.
+	// <code>lead-node-poll-interval</code> is how often to poll the lead node for status updates. Default is 100ms.
 	LeadNodePollInterval time.Duration `yaml:"lead-node-poll-interval"`
 	// <code>follower-catchup-timeout</code> is the initial wait time before checking if the lead has advanced during follower sync. Default is 5s.
 	FollowerCatchupTimeout time.Duration `yaml:"follower-catchup-timeout"`
 	// <code>follower-catchup-retry-interval</code> is how often to check if the follower has caught up to the target round. Default is 1s.
 	FollowerCatchupRetryInterval time.Duration `yaml:"follower-catchup-retry-interval"`
-	// <code>lead-resync-delay</code> is how long to wait before re-syncing when the lead advances during a sync operation. Default is 0s (immediate).
-	LeadResyncDelay time.Duration `yaml:"lead-resync-delay"`
+	// <code>wait-for-round-timeout</code> is the maximum time to wait for the follower node to reach a specific round. Default is 30s.
+	WaitForRoundTimeout time.Duration `yaml:"wait-for-round-timeout"`
 }
 
 // CatchupParams provides information required to sync a follower node to the pipeline round

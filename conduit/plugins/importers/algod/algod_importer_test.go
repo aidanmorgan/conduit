@@ -700,7 +700,6 @@ func TestAlgodImporter_ProvideMetrics(t *testing.T) {
 }
 
 func TestGetBlockErrors(t *testing.T) {
-	waitForRoundTimeout = time.Hour
 	testcases := []struct {
 		name                string
 		rnd                 uint64
@@ -769,7 +768,8 @@ func TestGetBlockErrors(t *testing.T) {
 			// Configure importer to use follow mode and mock server.
 			cfg := Config{
 				Mode:    followerModeStr,
-				NetAddr: mockServer.URL,
+				NetAddr:             mockServer.URL,
+				WaitForRoundTimeout: time.Hour,
 			}
 			cfgStr, err := yaml.Marshal(cfg)
 			require.NoError(t, err)
